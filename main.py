@@ -16,7 +16,11 @@ the bot has two components that share one account:
   one-bar downward steps in the smallest size the venue allows and sells
   the bounce a few bars later. On this pool a sudden drop is the one
   short-horizon pattern that has historically bounced, and at 100 USDC
-  a round trip's costs are near their floor.
+  a round trip's costs are near their floor. Its thresholds are scaled
+  to the realised one-bar volatility (v2): a fixed 0.15% dip is two
+  sigmas on the dev window but seven in a dead-quiet one, where v1
+  stalled below the fill bar; in quiet regimes the scalper also cycles
+  faster and its desperation tiers key off the pace deficit.
 
 A drawdown breaker flattens everything and parks the bot if the window
 turns hostile. All decisions are a deterministic function of the bars
@@ -40,7 +44,10 @@ T_ENTRY_MOM = 0.0030     # min momentum to enter a trend trade (0.30%)
 T_REGIME_BARS = 120      # regime lookback: the two hours behind must not fall
 T_TRAIL = 0.0035         # exit this far under the peak close since entry
 T_STOP = 0.0030          # exit this far under the entry reference close
-T_HOLD = 120             # trend time stop, in bars
+T_HOLD = 35              # trend time stop, in bars (v2: 120 -> 35; a momentum
+                         # trade that has not worked within half an hour is
+                         # dead weight, and the shorter stop frees the bot
+                         # for the next signal)
 T_FRACTION = 0.60        # share of equity spent on a trend entry
 T_COOLDOWN = 25          # bars after a trend exit before the next trend entry
 
@@ -60,6 +67,25 @@ P_START_BAR = 40         # first bar (of the phase) a pace buy may fire
 P_TARGET = 20            # fills to reach by P_DEADLINE bars into the phase
 P_DEADLINE = 240         # the race window's length in bars
 
+# --- pace scalper, volatility adaptation (v2) -------------------------------
+# On the dev window one bar moves about 0.07%, so a fixed 0.15% drop
+# threshold is about two sigmas. In a dead-quiet race window one bar may
+# move only 0.02%: the same fixed threshold is then seven sigmas and
+# almost never fires, which is how v1 stalled at 9 fills there. So the
+# drop threshold and the take-profit are scaled to the realised one-bar
+# volatility, the hold shrinks in quiet regimes (cycle time is what the
+# 20-fill bar really charges), and the desperation tiers key off the
+# pace deficit, not only off the clock.
+VOL_BARS = 40            # one-bar returns kept for the volatility estimate
+P_DROP_VOL_K = 2.0       # drop threshold = this many sigmas, capped as before
+P_DROP_FLOOR = 0.0003    # never demand less than a 0.03% dip
+P_TP_VOL_K = 6.0         # take-profit = this many sigmas, floored and capped
+P_TP_FLOOR = 0.0008      # quiet-regime take-profit floor (0.08%)
+P_QUIET_SIGMA = 0.00035  # below this one-bar sigma the regime counts as quiet
+P_HOLD_QUIET = 5         # pace time stop in a quiet regime, in bars
+P_PANIC_BAR = 100        # from here, far behind pace, any downtick under
+                         # the average fires (v1 waited until bar 195)
+
 # --- shared -----------------------------------------------------------------
 COOLDOWN_BARS = 2        # bars to wait after an exit before entering again
 MAX_ENTRIES = 90         # cap on entries per window
@@ -73,6 +99,9 @@ class Bot:
 
     def __init__(self):
         self.closes = []          # every CBBTC close seen (price_scale units)
+        self.rets = []            # recent one-bar returns (volatility estimate)
+        self.last_sigma = None    # latest volatility estimate
+        self.cur_tp = None        # take-profit of the open pace position
         self.ema_t_fast = None
         self.ema_t_slow = None
         self.ema_p = None
@@ -89,6 +118,10 @@ class Bot:
         self.entries_used = 0
 
     def _update_indicators(self, close):
+        if self.closes:
+            self.rets.append(close / self.closes[-1] - 1.0)
+            if len(self.rets) > VOL_BARS:
+                del self.rets[: len(self.rets) - VOL_BARS]
         self.closes.append(close)
         for attr, n in (("ema_t_fast", T_EMA_FAST), ("ema_t_slow", T_EMA_SLOW), ("ema_p", P_EMA)):
             k = 2.0 / (n + 1)
@@ -100,6 +133,14 @@ class Bot:
         if len(self.closes) < bars + 1:
             return None
         return self.closes[-1] / self.closes[-bars - 1] - 1.0
+
+    def _sigma(self):
+        """Stdev of the recent one-bar returns, or None while warming up."""
+        n = len(self.rets)
+        if n < 20:
+            return None
+        mean = sum(self.rets) / n
+        return (sum((r - mean) ** 2 for r in self.rets) / n) ** 0.5
 
 
 _S = Bot()
@@ -123,6 +164,7 @@ def on_batch(state, batch):
         return []
 
     close = int(bar["c"])
+    s.last_sigma = s._sigma()
     holding = state.positions.get(SYMBOL)
     held_qty = holding.qty if holding is not None else 0
     elapsed = state.seq - state.warmup_bars  # bars into the scored phase
@@ -154,7 +196,8 @@ def on_batch(state, batch):
             if s.entry_seq is not None and state.seq - s.entry_seq >= T_HOLD:
                 exit_now = True
         else:  # pace position: out fast, win or lose
-            if s.entry_ref is not None and close >= s.entry_ref * (1.0 + P_TP):
+            tp = s.cur_tp if s.cur_tp is not None else P_TP
+            if s.entry_ref is not None and close >= s.entry_ref * (1.0 + tp):
                 exit_now = True
             elif s.entry_ref is not None and close <= s.entry_ref * (1.0 - P_SL):
                 exit_now = True
@@ -166,10 +209,12 @@ def on_batch(state, batch):
                 s.trend_cooldown_until = state.seq + T_COOLDOWN
             s.mode = None
             s.hold_limit = None
+            s.cur_tp = None
             s.entry_ref = None
             s.entry_seq = None
             s.peak_close = None
-            s.cooldown_until = state.seq + COOLDOWN_BARS
+            quiet = s.last_sigma is not None and s.last_sigma < P_QUIET_SIGMA
+            s.cooldown_until = state.seq + (1 if quiet else COOLDOWN_BARS)
             return [_sell(s, held_qty)]
         return []
 
@@ -198,22 +243,39 @@ def on_batch(state, batch):
         due = min(P_TARGET, (P_TARGET * elapsed) // P_DEADLINE + 2)
         if s.fills < due and len(s.closes) >= P_EMA + 1 and s.ema_p is not None:
             one_bar = close / s.closes[-2] - 1.0
-            thr = P_DROP if s.fills >= due - 4 else P_DROP_LATE
+            deficit = due - s.fills
+            sigma = s.last_sigma
+            thr = P_DROP if deficit <= 4 else P_DROP_LATE
+            if sigma is not None:
+                # Scale the dip demand to the regime's own noise: two
+                # sigmas here is what 0.15% was on the dev window.
+                thr = min(thr, max(P_DROP_FLOOR, P_DROP_VOL_K * sigma))
             last_resort = False
+            any_tick = False
             any_close = False
-            if elapsed >= P_LAST_BAR and s.fills < due - 4:
-                thr = P_DROP_LAST  # window is running out: take smaller dips
+            if elapsed >= P_LAST_BAR and deficit > 4:
+                thr = min(thr, P_DROP_LAST)  # window running out: smaller dips
                 last_resort = True
-            if elapsed >= P_LATE_BAR and s.fills < due - 2:
-                thr = 0.0  # any downtick under the average will do
+            if elapsed >= P_PANIC_BAR and deficit >= 3:
+                any_tick = True  # far behind: any downtick under the average
                 last_resort = True
-            if elapsed >= P_FINAL_BAR and s.fills < due:
+            if elapsed >= P_LATE_BAR and deficit > 2:
+                any_tick = True
+                last_resort = True
+            if elapsed >= P_FINAL_BAR and deficit > 0:
                 any_close = True  # any close at all will do
                 last_resort = True
-            if (any_close or (close < s.ema_p and one_bar <= -thr)):
+            if any_close or (close < s.ema_p and (any_tick or one_bar <= -thr)):
                 mode = "pace"
                 notional = MIN_NOTIONAL
-                hold_limit = P_HOLD_LAST if last_resort else None
+                if last_resort:
+                    hold_limit = P_HOLD_LAST
+                    if sigma is not None and sigma < P_QUIET_SIGMA:
+                        hold_limit = P_HOLD_QUIET + 1  # desperation, but fast
+                elif sigma is not None and sigma < P_QUIET_SIGMA:
+                    hold_limit = P_HOLD_QUIET  # cycle faster while it is quiet
+                if sigma is not None:
+                    s.cur_tp = min(P_TP, max(P_TP_FLOOR, P_TP_VOL_K * sigma))
     if mode is None or notional is None or notional < MIN_NOTIONAL:
         return []
     s.mode = mode
